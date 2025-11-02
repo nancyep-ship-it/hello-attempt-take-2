@@ -1,0 +1,3 @@
+/*
+  X-Frame-Options: ALLOWALL
+  Content-Security-Policy: frame-ancestors https://*.circle.so https://app.circle.so https://*.circle.co https://*.hellogrouper.com 'self'

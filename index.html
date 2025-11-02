@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Grouper - Daily Movement Tracker Beta</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
+  <style>html,body,#root{height:100%}</style>
+</head>
+<body class="bg-slate-50">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useMemo, useState, useEffect, useRef } = React;
+
+    const fmt = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" });
+    const today = new Date();
+
+    function startOfMonth(d) { return new Date(d.getFullYear(), d.getMonth(), 1); }
+    function endOfMonth(d) { return new Date(d.getFullYear(), d.getMonth() + 1, 0); }
+    function addDays(d, n) { const dd = new Date(d); dd.setDate(dd.getDate() + n); return dd; }
+    function sameDay(a, b) { return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate(); }
+    function keyFor(d) { return `${d.getFullYear()}-${d.getMonth()+1}-${d.getDate()}`; }
+
+    const STORAGE_KEY = "movement-tracker-beta-v6";
+    function loadState() { try { const raw = localStorage.getItem(STORAGE_KEY); return raw ? JSON.parse(raw) : {}; } catch { return {}; } }
+    function saveState(state) { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+
+    function computeBadges(daysMoved, longestStreak, currentStreak) {
+      const badges = [];
+      if (daysMoved >= 1) badges.push({ id: "first-move", label: "First Move" });
+      if (currentStreak >= 3) badges.push({ id: "streak-3", label: "3-Day Streak" });
+      if (currentStreak >= 5) badges.push({ id: "streak-5", label: "5-Day Streak" });
+      if (daysMoved >= 10) badges.push({ id: "ten-days", label: "10 Days This Month" });
+      if (daysMoved >= 20) badges.push({ id: "twenty-days", label: "20 Days This Month" });
+      if (longestStreak >= 10) badges.push({ id: "streak-10", label: "10-Day Streak" });
+      return badges;
+    }
+
+    const MOCK_MEMBERS = [
+      { id: "m1", name: "Ava", avatar: "🧑‍🦳", currentStreak: 9, daysMoved: 18, longestStreak: 12, minutes: 210 },
+      { id: "m2", name: "Ben", avatar: "🧓", currentStreak: 2, daysMoved: 7, longestStreak: 7, minutes: 85 },
+      { id: "m3", name: "Chloe", avatar: "👩‍🦳", currentStreak: 6, daysMoved: 14, longestStreak: 9, minutes: 185 },
+      { id: "m4", name: "Diego", avatar: "👴", currentStreak: 4, daysMoved: 11, longestStreak: 8, minutes: 130 },
+      { id: "m5", name: "Eli", avatar: "🧔‍🦳", currentStreak: 10, daysMoved: 20, longestStreak: 13, minutes: 300 },
+      { id: "m6", name: "Farah", avatar: "👵", currentStreak: 1, daysMoved: 5, longestStreak: 5, minutes: 60 },
+      { id: "m7", name: "Gio", avatar: "🧓", currentStreak: 3, daysMoved: 9, longestStreak: 6, minutes: 95 },
+      { id: "m8", name: "Hana", avatar: "👩‍🦳", currentStreak: 8, daysMoved: 17, longestStreak: 10, minutes: 240 },
+    ];
+
+    function MovementTrackerBeta(){
+      const [state, setState] = useState(() => loadState());
+      const [tab, setTab] = useState("tracker");
+      const [goalMinutes, setGoalMinutes] = useState(() => state.__goalMinutes || 10);
+      const [introOpen, setIntroOpen] = useState(() => !state.__committed);
+
+      const monthStart = startOfMonth(today);
+      const monthEnd = endOfMonth(today);
+
+      const [sessionActive, setSessionActive] = useState(false);
+      const [elapsedSec, setElapsedSec] = useState(0);
+      const timerRef = useRef(null);
+
+      const monthDays = useMemo(() => {
+        const out = [];
+        const startWeekday = monthStart.getDay();
+        for (let i = 0; i < startWeekday; i++) out.push(null);
+        for (let d = 1; d <= monthEnd.getDate(); d++) { out.push(new Date(today.getFullYear(), today.getMonth(), d)); }
+        return out;
+      }, []);
+
+      const checked = useMemo(() => new Set(Object.keys(state).filter(k => state[k]?.moved)), [state]);
+      const daysMoved = checked.size;
+      const minutesThisMonth = useMemo(() => Object.keys(state)
+        .filter(k => !k.startsWith("__"))
+        .reduce((acc, k) => acc + (state[k]?.minutes || 0), 0), [state]);
+
+      const { currentStreak, longestStreak } = useMemo(() => {
+        let cur = 0;
+        for (let i = 0; i < 60; i++) { const d = addDays(today, -i); const k = keyFor(d); if (state[k]?.moved) cur++; else { if (i === 0) cur = 0; else break; } }
+        let longest = 0; let streak = 0;
+        for (let d = 1; d <= monthEnd.getDate(); d++) { const k = `${today.getFullYear()}-${today.getMonth()+1}-${d}`; if (state[k]?.moved) { streak++; longest = Math.max(longest, streak); } else { streak = 0; } }
+        return { currentStreak: cur, longestStreak: longest };
+      }, [state]);
+
+      const badges = computeBadges(daysMoved, longestStreak, currentStreak);
+
+      const [editOpen, setEditOpen] = useState(false);
+      const [editDate, setEditDate] = useState(null);
+      const [editMinutes, setEditMinutes] = useState(0);
+
+      function setDayMoved(d, moved, minutes = undefined) {
+        const k = keyFor(d);
+        const prev = state[k] || {};
+        const nextEntry = {
+          ...prev,
+          moved,
+          minutes: minutes !== undefined ? minutes : (prev.minutes || (moved ? goalMinutes : 0)),
+          ts: Date.now(),
+        };
+        const next = { ...state, [k]: nextEntry, __goalMinutes: goalMinutes, __committed: !introOpen || state.__committed };
+        setState(next); saveState(next);
+      }
+
+      function toggleDay(d) {
+        const willMove = !(state[keyFor(d)]?.moved);
+        setDayMoved(d, willMove);
+      }
+
+      function logToday() { toggleDay(today); }
+
+      function onKey(e, d) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleDay(d); } }
+
+      const [justLogged, setJustLogged] = useState(false);
+      useEffect(() => { const k = keyFor(today); setJustLogged(!!state[k]?.moved); }, [state]);
+
+      const me = useMemo(() => ({ id: "me", name: "You", avatar: "🌟", currentStreak, daysMoved, longestStreak, minutes: minutesThisMonth }), [currentStreak, daysMoved, longestStreak, minutesThisMonth]);
+      const leaderboard = useMemo(() => {
+        const all = [me, ...MOCK_MEMBERS];
+        const sorted = all.sort((a,b) => {
+          if (b.currentStreak !== a.currentStreak) return b.currentStreak - a.currentStreak;
+          if (b.daysMoved !== a.daysMoved) return b.daysMoved - a.daysMoved;
+          if (b.minutes !== a.minutes) return b.minutes - a.minutes;
+          return b.longestStreak - a.longestStreak;
+        });
+        const myIndex = sorted.findIndex(p => p.id === "me");
+        const myRank = myIndex + 1;
+        const percentile = Math.round(((sorted.length - myIndex) / sorted.length) * 100);
+        return { sorted, myRank, percentile };
+      }, [me]);
+
+      const [page, setPage] = useState(0);
+      const pageSize = 5;
+      const totalPages = Math.ceil(leaderboard.sorted.length / pageSize);
+      const pageItems = leaderboard.sorted.slice(page * pageSize, page * pageSize + pageSize);
+
+      const goalSec = goalMinutes * 60;
+      const pct = Math.min(1, elapsedSec / goalSec);
+      const ringSize = 110; const stroke = 10; const radius = (ringSize - stroke) / 2; const circumference = 2 * Math.PI * radius; const dash = circumference * pct;
+
+      function startSession() { if (sessionActive) return; setSessionActive(true); setElapsedSec(0); timerRef.current = setInterval(() => setElapsedSec(prev => prev + 1), 1000); }
+      function endSession() {
+        if (!sessionActive) return; clearInterval(timerRef.current); timerRef.current = null; setSessionActive(false);
+        const mins = Math.floor(elapsedSec / 60); if (mins > 0) setDayMoved(today, true, mins);
+      }
+
+      useEffect(() => {
+        const alreadyLogged = checked.has(keyFor(today));
+        if (sessionActive && !alreadyLogged && elapsedSec >= goalSec) {
+          const mins = Math.floor(elapsedSec / 60); setDayMoved(today, true, mins);
+        }
+      }, [elapsedSec, sessionActive, goalSec]);
+
+      useEffect(() => { const next = { ...state, __goalMinutes: goalMinutes }; setState(next); saveState(next); }, [goalMinutes]);
+
+      function openEdit(d) {
+        const k = keyFor(d); const entry = state[k];
+        setEditDate(d); setEditMinutes(entry?.minutes || goalMinutes); setEditOpen(true);
+      }
+      function saveEdit() { if (!editDate) return; const mins = Math.max(0, Math.floor(Number(editMinutes) || 0)); setDayMoved(editDate, mins > 0, mins); setEditOpen(false); }
+
+      function commitGoal() {
+        const next = { ...state, __goalMinutes: goalMinutes, __committed: true };
+        setState(next); saveState(next); setIntroOpen(false); setTab("tracker");
+      }
+
+      const I = {
+        check: (cls="") => <span className={cls} aria-hidden>✅</span>,
+        flame: (cls="") => <span className={cls} aria-hidden>🔥</span>,
+        cal:   (cls="") => <span className={cls} aria-hidden>📅</span>,
+        trophy:(cls="") => <span className={cls} aria-hidden>🏆</span>,
+        clock: (cls="") => <span className={cls} aria-hidden>⏰</span>,
+        info:  (cls="") => <span className={cls} aria-hidden>ℹ️</span>,
+        award: (cls="") => <span className={cls} aria-hidden>🥇</span>,
+        users: (cls="") => <span className={cls} aria-hidden>👥</span>,
+        left:  (cls="") => <span className={cls} aria-hidden>‹</span>,
+        right: (cls="") => <span className={cls} aria-hidden>›</span>,
+        spark: (cls="") => <span className={cls} aria-hidden>✨</span>,
+        play:  (cls="") => <span className={cls} aria-hidden>▶️</span>,
+        stop:  (cls="") => <span className={cls} aria-hidden>⏹</span>,
+        target:(cls="") => <span className={cls} aria-hidden>🎯</span>,
+        heart: (cls="") => <span className={cls} aria-hidden>❤️</span>,
+        x:     (cls="") => <span className={cls} aria-hidden>✖️</span>,
+        gear:  (cls="") => <span className={cls} aria-hidden>⚙️</span>,
+      };
+
+      if (introOpen) {
+        return (
+          <IntroScreen goalMinutes={goalMinutes} setGoalMinutes={setGoalMinutes} onCommit={commitGoal} onClose={() => setIntroOpen(false)} committed={!!state.__committed} />
+        );
+      }
+
+      return (
+        <div className="min-h-screen w-full bg-slate-50 text-slate-900 flex items-start justify-center p-4 md:p-6">
+          <div className="w-full max-w-md md:max-w-5xl grid gap-4 md:gap-6">
+            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button onClick={() => setTab("tracker")} className={`px-4 py-2 rounded-xl text-sm font-semibold transition-all ${tab === "tracker" ? "bg-slate-900 text-white" : "bg-white text-slate-800 hover:bg-slate-100"}`} aria-pressed={tab === "tracker"}>My Tracker</button>
+                <button onClick={() => setTab("leaderboard")} className={`px-4 py-2 rounded-xl text-sm font-semibold transition-all ${tab === "leaderboard" ? "bg-slate-900 text-white" : "bg-white text-slate-800 hover:bg-slate-100"}`} aria-pressed={tab === "leaderboard"}>Leaderboard</button>
+              </div>
+              <button onClick={() => setIntroOpen(true)} className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold hover:bg-slate-50" aria-label="Why Daily Movement & Goal Settings">
+                {I.gear("h-4 w-4")} Why Movement & Goal
+              </button>
+            </div>
+
+            {tab === "tracker" ? (
+              <div className="w-full grid gap-4 md:gap-6 md:grid-cols-3">
+                <section className="md:col-span-1 bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
+                  <div className="flex items-center gap-2 mb-2">
+                    {I.flame("")}<h2 className="text-lg font-semibold">Daily Movement</h2>
+                  </div>
+                  <p className="text-sm text-slate-600">Set a small daily goal and join our livestream. Your day auto-logs when you reach your goal.</p>
+
+                  <div className="mt-4 flex items-center gap-2">
+                    {I.target("h-4 w-4 text-slate-600")}<label htmlFor="goal" className="text-sm text-slate-700 font-medium">Daily minute goal</label>
+                    <select id="goal" value={goalMinutes} onChange={(e) => setGoalMinutes(Number(e.target.value))} className="ml-auto rounded-lg border border-slate-300 px-2 py-1 text-sm">
+                      {[5,10,12,15,20].map(v => <option key={v} value={v}>{v} min</option>)}
+                    </select>
+                  </div>
+
+                  <div className="mt-5 flex flex-col items-center">
+                    <div className="relative" style={{ width: 110, height: 110 }} aria-label={`Progress ${Math.round(pct*100)}%`}>
+                      <svg width={110} height={110}>
+                        <circle cx={55} cy={55} r={45} strokeWidth={10} stroke="#e2e8f0" fill="none" />
+                        <circle cx={55} cy={55} r={45} strokeWidth={10} strokeLinecap="round" strokeDasharray={`${dash} ${circumference}`} stroke="#16a34a" fill="none" transform="rotate(-90 55 55)" />
+                      </svg>
+                      <div className="absolute inset-0 flex flex-col items-center justify-center">
+                        <div className="text-2xl font-bold">{Math.min(goalMinutes, Math.floor(elapsedSec/60))}<span className="text-sm">/{goalMinutes}</span></div>
+                        <div className="text-xs text-slate-500">min today</div>
+                      </div>
+                    </div>
+
+                    {!sessionActive ? (
+                      <button onClick={startSession} className="mt-4 inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold hover:bg-slate-50">
+                        {I.play("h-4 w-4")} Join Daily Movement
+                      </button>
+                    ) : (
+                      <button onClick={endSession} className="mt-4 inline-flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 px-4 py-2 text-sm font-semibold hover:bg-rose-100">
+                        {I.stop("h-4 w-4")} End Session
+                      </button>
+                    )}
+
+                    <button onClick={logToday} className={`mt-2 w-full inline-flex items-center justify-center rounded-xl px-4 py-3 text-sm font-semibold shadow-sm border transition-all focus:outline-none focus:ring-2 focus:ring-offset-2 ${checked.has(keyFor(today)) ? "bg-emerald-600 text-white border-emerald-700 focus:ring-emerald-600" : "bg-white text-slate-900 border-slate-300 hover:bg-slate-100 focus:ring-slate-400"}`} aria-pressed={checked.has(keyFor(today))} aria-label={checked.has(keyFor(today)) ? "Movement logged for today" : "Log today's movement"}>
+                      {checked.has(keyFor(today)) ? (<>{I.check("h-4 w-4 mr-2")} Logged for Today</>) : (<>{I.clock("h-4 w-4 mr-2")} I Moved Today</>)}
+                    </button>
+
+                    <p className="mt-2 text-xs text-slate-600 text-center">Joining the livestream starts your timer; once you hit your goal, we’ll check you in automatically.</p>
+
+                    <div className="mt-4 grid grid-cols-2 gap-2 w-full">
+                      <div className="rounded-xl bg-slate-100 p-3 text-center"><div className="text-xl font-bold">{minutesThisMonth}</div><div className="text-xs text-slate-600">Minutes this month</div></div>
+                      <div className="rounded-xl bg-slate-100 p-3 text-center"><div className="text-xl font-bold">{daysMoved}</div><div className="text-xs text-slate-600">Move days</div></div>
+                    </div>
+                  </div>
+
+                  <div className="mt-5 grid grid-cols-3 gap-3 text-center">
+                    <div className="bg-slate-100 rounded-xl p-3"><div className="text-2xl font-bold">{currentStreak}</div><div className="text-xs text-slate-600">Day Streak</div></div>
+                    <div className="bg-slate-100 rounded-xl p-3"><div className="text-2xl font-bold">{longestStreak}</div><div className="text-xs text-slate-600">Longest Streak</div></div>
+                    <div className="bg-slate-100 rounded-xl p-3"><div className="text-2xl font-bold">{minutesThisMonth}</div><div className="text-xs text-slate-600">Total Minutes</div></div>
+                  </div>
+
+                  <div className="mt-5 flex items-start gap-2 text-xs text-slate-600">
+                    {I.info("h-4 w-4 mt-0.5")}<p>Seated or standing both count. Move at your own pace. Stop if you feel pain.</p>
+                  </div>
+                </section>
+
+                <section className="md:col-span-2 bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
+                  <div className="flex items-center gap-2 mb-3">{I.cal("h-5 w-5")}<h2 className="text-lg font-semibold">{fmt.format(today)}</h2></div>
+
+                  <div className="-mx-5 px-5 overflow-x-auto md:overflow-visible">
+                    <div className="grid grid-cols-7 gap-2 text-center text-xs font-medium text-slate-600 min-w-[560px] md:min-w-0">
+                      {["Sun","Mon","Tue","Wed","Thu","Fri","Sat"].map((d) => (<div key={d} className="py-1">{d}</div>))}
+                    </div>
+                    <div className="mt-2 grid grid-cols-7 gap-2 min-w-[560px] md:min-w-0">
+                      {monthDays.map((d, i) => {
+                        if (!d) return <div key={`b-${i}`} className="h-12 md:h-10" />;
+                        const isToday = sameDay(d, today);
+                        const checkedToday = checked.has(keyFor(d));
+                        return (
+                          <button
+                            key={keyFor(d)}
+                            onClick={() => checkedToday ? openEdit(d) : toggleDay(d)}
+                            onKeyDown={(e) => onKey(e, d)}
+                            className={`h-12 md:h-10 rounded-xl border text-base md:text-sm focus:outline-none focus:ring-2 focus:ring-offset-2 transition-all flex items-center justify-center select-none ${checkedToday ? "bg-emerald-50 border-emerald-300" : "bg-white border-slate-300 hover:bg-slate-50"} ${isToday ? "ring-2 ring-indigo-400 ring-offset-2" : ""}`}
+                            aria-pressed={checkedToday}
+                            aria-label={`${checkedToday ? "Edit" : "Mark"} ${d.toDateString()} as moved`}
+                          >
+                            <span className={`font-semibold ${checkedToday ? "text-emerald-700" : "text-slate-700"}`}>{d.getDate()}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="mt-4 hidden md:block">
+                    <h3 className="text-sm font-semibold text-slate-700 mb-2 flex items-center gap-2">{I.trophy("h-4 w-4")} Badges</h3>
+                    <div className="flex flex-wrap gap-2">
+                      {badges.length === 0 ? (
+                        <span className="text-xs text-slate-500">Complete your first check-in to start earning badges.</span>
+                      ) : (
+                        badges.map(b => (
+                          <span key={b.id} className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-800">
+                            {I.award("h-3 w-3")} {b.label}
+                          </span>
+                        ))
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="mt-4 md:hidden">
+                    <details className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                      <summary className="text-sm font-semibold text-slate-700 cursor-pointer">Badges</summary>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {badges.length === 0 ? (
+                          <span className="text-xs text-slate-500">Complete your first check-in to start earning badges.</span>
+                        ) : (
+                          badges.map(b => (
+                            <span key={b.id} className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-800">
+                              {I.award("h-3 w-3")} {b.label}
+                            </span>
+                          ))
+                        )}
+                      </div>
+                    </details>
+                  </div>
+
+                  <div className="mt-3 hidden md:block">
+                    <h3 className="text-sm font-semibold text-slate-700 mb-2 flex items-center gap-2">{I.heart("h-4 w-4")} Helpful Tips & Encouragement</h3>
+                    <TipsGrid />
+                  </div>
+                  <div className="mt-3 md:hidden">
+                    <details className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                      <summary className="text-sm font-semibold text-slate-700 cursor-pointer">Helpful Tips & Encouragement</summary>
+                      <div className="mt-2"><TipsGrid /></div>
+                    </details>
+                  </div>
+                </section>
+
+                <section className="md:col-span-3 text-center text-xs text-slate-600">
+                  Movements count whether performed <strong>seated</strong> or <strong>standing</strong>. Always move at your own pace and stop if you feel pain.
+                </section>
+              </div>
+            ) : (
+              <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
+                <div className="flex items-center justify-between mb-4">
+                  <div className="flex items-center gap-2">{I.users("h-5 w-5")}<h2 className="text-lg font-semibold">Community Leaderboard</h2></div>
+                  <div className="text-sm text-slate-600 flex items-center gap-2">{I.spark("h-4 w-4")} You’re in the <span className="font-semibold">top {(() => { const all=[{...me},...MOCK_MEMBERS]; const sorted=all.sort((a,b)=>b.currentStreak-a.currentStreak||b.daysMoved-a.daysMoved||b.minutes-a.minutes||b.longestStreak-a.longestStreak); const idx=sorted.findIndex(p=>p.id==="me"); return Math.round(((sorted.length-idx)/sorted.length)*100); })()}%</span></div>
+                </div>
+
+                <YourRankCard me={me} leaderboard={{...leaderboard}} I={I} />
+
+                <div className="grid grid-cols-7 text-xs font-semibold text-slate-600 px-3 py-2"><div className="col-span-3">Member</div><div className="text-center">Streak</div><div className="text-center">Days</div><div className="text-center">Minutes</div><div className="text-center">Longest</div></div>
+
+                <div className="divide-y">
+                  {pageItems.map((p, idx) => { const globalIndex = page * pageSize + idx + 1; const isMe = p.id === "me"; return (
+                    <div key={p.id} className={`grid grid-cols-7 items-center px-3 py-3 ${isMe ? "bg-emerald-50" : ""}`}>
+                      <div className="col-span-3 flex items-center gap-3"><div className="w-6 text-center">{globalIndex}</div><div className="text-xl">{p.avatar}</div><div className="text-sm font-medium">{isMe ? "You" : p.name}</div></div>
+                      <div className="text-center text-sm">{p.currentStreak}</div>
+                      <div className="text-center text-sm">{p.daysMoved}</div>
+                      <div className="text-center text-sm">{p.minutes}</div>
+                      <div className="text-center text-sm">{p.longestStreak}</div>
+                    </div>
+                  );})}
+                </div>
+
+                <div className="mt-4 flex items-center justify-between">
+                  <button onClick={() => setPage(p => Math.max(0, p - 1))} className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium hover:bg-slate-50" disabled={page === 0}>{I.left("h-4 w-4")} Prev</button>
+                  <div className="text-xs text-slate-600">Page {page + 1} of {totalPages}</div>
+                  <button onClick={() => setPage(p => Math.min(totalPages - 1, p + 1))} className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium hover:bg-slate-50" disabled={page >= totalPages - 1}>Next {I.right("h-4 w-4")}</button>
+                </div>
+
+                <p className="mt-4 text-xs text-slate-600 text-center">Leaderboard ranks by <span className="font-semibold">current streak</span>, then <span className="font-semibold">days moved</span>, then <span className="font-semibold">minutes</span>, then <span className="font-semibold">longest streak</span>. Demo data shown; replace with API feed.</p>
+              </div>
+            )}
+
+            <div className="md:hidden fixed bottom-0 inset-x-0 z-40">
+              <div className="mx-4 mb-4 rounded-2xl border border-slate-300 bg-white shadow-lg p-3 flex items-center gap-3" style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 12px)' }}>
+                <div className="relative" style={{ width: 44, height: 44 }} aria-hidden>
+                  <svg width={44} height={44}>
+                    <circle cx={22} cy={22} r={18} strokeWidth={6} stroke="#e2e8f0" fill="none" />
+                    <circle cx={22} cy={22} r={18} strokeWidth={6} strokeLinecap="round" strokeDasharray={`${Math.min(1, (elapsedSec / Math.max(1, goalMinutes*60))) * (2 * Math.PI * 18)} ${2 * Math.PI * 18}`} stroke="#16a34a" fill="none" transform="rotate(-90 22 22)" />
+                  </svg>
+                  <div className="absolute inset-0 flex items-center justify-center text-xs font-semibold">{Math.min(goalMinutes, Math.floor(elapsedSec/60))}</div>
+                </div>
+                {!sessionActive ? (
+                  <button onClick={startSession} className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 text-white px-4 py-3 text-sm font-semibold">Join Daily Movement</button>
+                ) : (
+                  <button onClick={endSession} className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-rose-600 text-white px-4 py-3 text-sm font-semibold">End Session</button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {editOpen && (
+            <div className="fixed inset-0 z-50">
+              <div className="absolute inset-0 bg-slate-900/50" onClick={() => setEditOpen(false)} />
+              <div className="absolute inset-x-0 bottom-0 bg-white rounded-t-2xl shadow-xl p-5 animate-in slide-in-from-bottom duration-200 md:max-w-lg md:mx-auto">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base font-semibold">Edit minutes</h3>
+                  <button onClick={() => setEditOpen(false)} className="rounded-full p-1 hover:bg-slate-100" aria-label="Close">{I.x("h-5 w-5")}</button>
+                </div>
+                <p className="mt-1 text-xs text-slate-600">Adjust minutes for {editDate ? editDate.toDateString() : ""}.</p>
+                <div className="mt-4 flex items-center gap-3">
+                  <input type="number" inputMode="numeric" min={0} step={1} value={editMinutes} onChange={(e) => setEditMinutes(e.target.value)} className="w-24 rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                  <span className="text-sm text-slate-600">minutes</span>
+                </div>
+                <div className="mt-5 flex items-center gap-2">
+                  <button onClick={saveEdit} className="flex-1 inline-flex items-center justify-center rounded-xl bg-slate-900 text-white px-4 py-2 text-sm font-semibold">Save</button>
+                  <button onClick={() => { setEditMinutes(0); saveEdit(); }} className="flex-1 inline-flex items-center justify-center rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold">Clear day</button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function YourRankCard({ me, leaderboard, I }){
+      return (
+        <div className="mb-4 rounded-xl border border-indigo-200 bg-indigo-50 p-4 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <span className="text-2xl">{me.avatar}</span>
+            <div>
+              <div className="text-sm font-semibold">You</div>
+              <div className="text-xs text-slate-600">Rank #{leaderboard.myRank} • Streak {me.currentStreak} • Days {me.daysMoved} • Minutes {me.minutes}</div>
+            </div>
+          </div>
+          <div className="text-xs text-slate-600">Longest streak: <span className="font-semibold">{me.longestStreak}</span></div>
+        </div>
+      );
+    }
+
+    function TipsGrid(){
+      return (
+        <div className="grid gap-3 md:grid-cols-3">
+          <div className="rounded-xl border border-slate-200 p-3 bg-slate-50 flex items-start gap-3"><div className="text-2xl" aria-hidden>🧓</div><p className="text-xs text-slate-700"><span className="font-semibold">Seated counts.</span> Try gentle ankle circles and posture lifts. Small steps add up.</p></div>
+          <div className="rounded-xl border border-slate-200 p-3 bg-slate-50 flex items-start gap-3"><div className="text-2xl" aria-hidden>🧘‍♀️</div><p className="text-xs text-slate-700"><span className="font-semibold">Balance safely.</span> Use a counter or sturdy chair for support while you practice.</p></div>
+          <div className="rounded-xl border border-slate-200 p-3 bg-slate-50 flex items-start gap-3"><div className="text-2xl" aria-hidden>👵</div><p className="text-xs text-slate-700"><span className="font-semibold">Breathe and smile.</span> Focus on steady breathing. Feeling good is the goal.</p></div>
+          <div className="rounded-xl border border-slate-200 p-3 bg-slate-50 flex items-start gap-3"><div className="text-2xl" aria-hidden>🚶‍♀️</div><p className="text-xs text-slate-700"><span className="font-semibold">Modify your way.</span> Cane, walker, or wheelchair? We’ve got a version for you.</p></div>
+          <div className="rounded-xl border border-slate-200 p-3 bg-slate-50 flex items-start gap-3"><div className="text-2xl" aria-hidden>🧑‍🦳</div><p className="text-xs text-slate-700"><span className="font-semibold">Consistency wins.</span> 5–10 minutes a day builds strength and confidence.</p></div>
+          <div className="rounded-xl border border-slate-200 p-3 bg-slate-50 flex items-start gap-3"><span className="h-5 w-5" aria-hidden>❤️</span><p className="text-xs text-slate-700"><span className="font-semibold">Be kind to yourself.</span> Progress looks different for everyone. You’re doing great.</p></div>
+        </div>
+      );
+    }
+
+    function runBasicTests() {
+      try {
+        const d0 = new Date(2025, 0, 31);
+        const d1 = addDays(d0, 1);
+        console.assert(d1.getDate() === 1 && d1.getMonth() === 1, "addDays should roll over to Feb 1");
+        const sm = startOfMonth(new Date(2025, 6, 15));
+        console.assert(sm.getDate() === 1, "startOfMonth should set date to 1");
+        const em = endOfMonth(new Date(2024, 1, 10));
+        console.assert(em.getDate() === 29, "endOfMonth should handle leap years");
+        const a = new Date(2025, 4, 10);
+        const b = new Date(2025, 4, 10);
+        console.assert(sameDay(a, b), "sameDay should be true for identical Y/M/D");
+        const k = keyFor(new Date(2025, 10, 5));
+        console.assert(k === "2025-11-5", "keyFor should format YYYY-M-D without leading zeros");
+      } catch (e) {
+        console.error("MovementTrackerBeta tests failed:", e);
+      }
+    }
+
+    function IntroScreen({ goalMinutes, setGoalMinutes, onCommit, onClose, committed }){
+      useEffect(() => { runBasicTests(); }, []);
+      return (
+        <div className="min-h-screen w-full bg-slate-50 text-slate-900 flex items-start justify-center p-4">
+          <div className="w-full max-w-md grid gap-5">
+            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
+              <div className="text-3xl">🩵</div>
+              <h1 className="mt-2 text-2xl font-bold">Why Daily Movement Matters</h1>
+              <p className="mt-2 text-sm text-slate-600">Short, gentle movement most days protects brain, heart, balance, and mood. It’s not about perfection—it's about consistency, community, and feeling better in your body.</p>
+              <a href="https://hellogrouper.com/articles/healthy-aging-movement" target="_blank" rel="noreferrer" className="mt-3 inline-block text-sm font-semibold text-slate-800 underline">Learn more about how daily movement supports healthy aging →</a>
+              <div className="mt-6 p-4 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="flex items-center gap-2"><span aria-hidden>🎯</span><h2 className="text-sm font-semibold">Commit to your daily goal</h2></div>
+                <p className="mt-1 text-xs text-slate-600">Choose a small, doable target. We’ll track your streak and cheer you on.</p>
+                <div className="mt-3 flex items-center gap-2">
+                  <label htmlFor="goal-intro" className="text-sm text-slate-700">Daily minute goal:</label>
+                  <select id="goal-intro" value={goalMinutes} onChange={(e) => setGoalMinutes(Number(e.target.value))} className="ml-auto rounded-lg border border-slate-300 px-3 py-2 text-sm">
+                    {[5,10,12,15,20].map(v => <option key={v} value={v}>{v} min</option>)}
+                  </select>
+                </div>
+                <button onClick={onCommit} className="mt-4 w-full inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 text-white px-4 py-3 text-sm font-semibold">
+                  {committed ? "Save & Return to Tracker" : "I’m In — Start My Daily Movement"}
+                </button>
+                <button onClick={onClose} className="mt-2 w-full inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-semibold">Back to Tracker</button>
+                <p className="mt-2 text-xs text-slate-500 text-center">You can change this goal anytime.</p>
+                <div className="mt-4 text-[11px] leading-4 text-slate-500">
+                  <strong>Privacy:</strong> We track only your movement check-ins (days and minutes) to show streaks and badges. We do not collect location or sensitive health data. Your goal and streak are visible to you; leaderboard shares only streak stats, not medical information.
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    function App(){ return <MovementTrackerBeta />; }
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
